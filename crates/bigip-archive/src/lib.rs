@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-mod aes_cfb;
 pub mod openpgp;
 pub mod ucs;
 

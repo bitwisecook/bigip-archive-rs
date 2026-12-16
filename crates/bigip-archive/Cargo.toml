@@ -15,12 +15,15 @@ repository.workspace = true
 thiserror = "2"
 flate2 = "1"
 tar = "0.4"
-aes = "0.9"
-digest = "0.11"
-md-5 = "0.11"
-sha1 = "0.11"
 sha2 = "0.11"
-ripemd = "0.2"
+glomar-pgp = "=0.6.0"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Enable the browser RNG backend for the OpenPGP dependency.
+glomar = { version = "0.6", features = ["wasm-js"] }
+
+[dev-dependencies]
+base64 = "0.23"
 
 [lints]
 workspace = true

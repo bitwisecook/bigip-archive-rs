@@ -91,3 +91,28 @@ fn wrong_passphrase_is_rejected() {
         "unexpected error: {msg}"
     );
 }
+
+#[test]
+fn armored_openpgp_extracts_the_same_archive() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+
+    let encrypted = read("sample-encrypted.ucs");
+    let passphrase = passphrase();
+    for engine in [STANDARD, STANDARD_NO_PAD] {
+        let payload = engine.encode(&encrypted);
+        let armored =
+            format!("-----BEGIN PGP MESSAGE-----\n\n{payload}\n-----END PGP MESSAGE-----\n");
+        assert_eq!(
+            decrypt_symmetric(armored.as_bytes(), passphrase.as_bytes()).unwrap(),
+            read("sample.ucs")
+        );
+    }
+}
+
+#[test]
+fn encrypted_archive_rejects_an_invalid_integrity_trailer() {
+    let mut encrypted = read("sample-encrypted.ucs");
+    *encrypted.last_mut().expect("encrypted fixture") ^= 1;
+    assert!(decrypt_symmetric(&encrypted, passphrase().as_bytes()).is_err());
+}
