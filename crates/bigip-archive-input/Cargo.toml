@@ -1,0 +1,22 @@
+# Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
+# SPDX-License-Identifier: MIT
+
+[package]
+name = "bigip-archive-input"
+description = "Host file, stdin and passphrase handling for BIG-IP archive readers"
+publish.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bigip-archive = { path = "../bigip-archive" }
+thiserror = "2"
+
+[dev-dependencies]
+temp-env = "0.3"
+
+[lints]
+workspace = true

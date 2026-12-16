@@ -1,0 +1,252 @@
+// Copyright (C) 2026 James Deucker (bitwisecook) <https://github.com/bitwisecook>
+// SPDX-License-Identifier: MIT
+
+//! Shared file-input helpers for f5 verbs.
+//!
+//! `.ucs` archives — plain *or* encrypted (`OpenPGP`), and gzipped / `OpenPGP`
+//! streams from stdin — are transparently extracted to SCF, so every verb that
+//! reads via [`read_path`] accepts a UCS the same way it accepts `.scf` /
+//! `.conf`. This is the I/O shell over the pure [`bigip_archive::ucs`] core: the only
+//! place in the crate that touches the filesystem / stdin.
+
+use std::io::Read;
+use std::path::Path;
+
+use bigip_archive::{UcsError, is_pgp_bytes, is_ucs_bytes, ucs_archive_to_scf};
+
+/// The default environment variable for a UCS passphrase.
+pub const DEFAULT_PASSPHRASE_ENV: &str = "F5_UCS_PASSPHRASE";
+
+/// An error resolving a path input. Rendered as `error: {msg}` (exit 2) by the
+/// binary, mirroring `(OSError, ValueError, FileNotFoundError)`
+/// handling.
+#[derive(Debug, thiserror::Error)]
+pub enum PathError {
+    /// Missing file: matches `FileNotFoundError(f"not a file: {path}")`.
+    #[error("not a file: {0}")]
+    NotAFile(String),
+    /// An I/O failure reading the file or stdin.
+    #[error("{0}")]
+    Io(String),
+    /// A UCS / decode failure (invalid archive, wrong passphrase, …).
+    #[error("{0}")]
+    Ucs(String),
+}
+
+impl From<UcsError> for PathError {
+    fn from(e: UcsError) -> Self {
+        PathError::Ucs(e.0)
+    }
+}
+
+/// How to resolve a UCS decryption passphrase (the `add_passphrase_args` /
+/// `provider_from_args` shape
+#[derive(Debug, Clone)]
+pub struct PassphraseOptions {
+    /// An explicit passphrase (highest priority).
+    pub explicit: Option<String>,
+    /// Environment variable consulted when no explicit value is given.
+    pub env_var: String,
+    /// Whether interactive prompting is permitted.
+    pub allow_prompt: bool,
+    /// Interactive-prompt callback, supplied by a binary. The pure library
+    /// performs no I/O itself; when `allow_prompt` is set and neither
+    /// `explicit` nor the env var resolved a value, this is invoked as the last
+    /// resort (a binary wires a secure TTY prompt here). `Err`/empty falls
+    /// through to the standard "set the env var" error — e.g. when there is no
+    /// controlling terminal — matching the provider's TTY fallback.
+    pub prompt: Option<fn() -> Result<String, String>>,
+}
+
+impl Default for PassphraseOptions {
+    fn default() -> Self {
+        PassphraseOptions {
+            explicit: None,
+            env_var: DEFAULT_PASSPHRASE_ENV.to_owned(),
+            allow_prompt: true,
+            prompt: None,
+        }
+    }
+}
+
+/// Resolve a passphrase: explicit → `$env_var` → interactive prompt → error.
+///
+/// Mirrors `resolve_passphrase`'s resolution order and its
+/// `UcsPassphraseError` message. The pure library never performs I/O itself; the
+/// interactive step calls [`PassphraseOptions::prompt`] (a binary-supplied
+/// secure TTY prompt) only when [`PassphraseOptions::allow_prompt`] is set and
+/// nothing earlier resolved a value.
+pub fn resolve_passphrase(opts: &PassphraseOptions) -> Result<String, UcsError> {
+    if let Some(p) = &opts.explicit
+        && !p.is_empty()
+    {
+        return Ok(p.clone());
+    }
+    if !opts.env_var.is_empty()
+        && let Ok(v) = std::env::var(&opts.env_var)
+        && !v.is_empty()
+    {
+        return Ok(v);
+    }
+    if opts.allow_prompt
+        && let Some(prompt) = opts.prompt
+        && let Ok(p) = prompt()
+        && !p.is_empty()
+    {
+        return Ok(p);
+    }
+    Err(UcsError(format!(
+        "this UCS archive is encrypted and requires a passphrase; set the {} \
+         environment variable or pass it explicitly",
+        opts.env_var
+    )))
+}
+
+/// File extensions for configuration archives.
+fn is_archive_suffix(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ucs") || e.eq_ignore_ascii_case("qkview"))
+}
+
+/// Whether `raw` should be extracted/decrypted as a UCS archive (mirrors
+/// `_looks_like_ucs`): `OpenPGP` magic is unambiguous, so an encrypted UCS is
+/// recognised regardless of extension; plain gzip magic is only treated as a
+/// configuration archive for `.ucs` or `.qkview` paths or stdin.
+fn looks_like_ucs(raw: &[u8], has_archive_suffix: bool, is_stdin: bool) -> bool {
+    if is_pgp_bytes(raw) {
+        return true;
+    }
+    if is_ucs_bytes(raw) {
+        return is_stdin || has_archive_suffix;
+    }
+    false
+}
+
+/// Return `(uri, source)` for `path_str`. `-` reads stdin.
+///
+/// UCS and gzip-tar `QKView` configuration archives, as well as gzip or
+/// `OpenPGP` streams from stdin, are extracted to SCF via [`ucs_archive_to_scf`].
+/// Other inputs are decoded UTF-8 with lossy replacement (invalid bytes →
+/// U+FFFD); `strict` makes an undecodable byte an error instead.
+pub fn read_path(
+    path_str: &str,
+    strict: bool,
+    opts: &PassphraseOptions,
+) -> Result<(String, String), PathError> {
+    let input = read_source(path_str, strict, opts)?;
+    Ok((input.uri, input.source))
+}
+
+/// Source text and provenance for a configuration input.
+#[derive(Debug, Clone)]
+pub struct ConfigSource {
+    /// Canonical file URI or the stdin origin.
+    pub uri: String,
+    /// Configuration text, including an SCF view of an archive.
+    pub source: String,
+    /// Whether the source was extracted from an archive.
+    pub extracted_from_ucs: bool,
+}
+
+/// Read text or extract an archive while retaining input provenance.
+pub fn read_source(
+    path_str: &str,
+    strict: bool,
+    opts: &PassphraseOptions,
+) -> Result<ConfigSource, PathError> {
+    let provider = move || resolve_passphrase(opts);
+
+    if path_str == "-" {
+        let mut raw = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut raw)
+            .map_err(|e| PathError::Io(format!("failed to read stdin: {e}")))?;
+        if looks_like_ucs(&raw, false, true) {
+            let scf = ucs_archive_to_scf(&raw, &provider, false, "stdin")?;
+            return Ok(ConfigSource {
+                uri: "stdin://input".to_owned(),
+                source: scf,
+                extracted_from_ucs: true,
+            });
+        }
+        return Ok(ConfigSource {
+            uri: "stdin://input".to_owned(),
+            source: decode(&raw, strict)?,
+            extracted_from_ucs: false,
+        });
+    }
+
+    let path = Path::new(path_str);
+    let abs = std::fs::canonicalize(path).map_err(|_| PathError::NotAFile(path_str.to_owned()))?;
+    if !abs.is_file() {
+        return Err(PathError::NotAFile(path_str.to_owned()));
+    }
+    let raw = std::fs::read(&abs)
+        .map_err(|e| PathError::Io(format!("failed to read {path_str}: {e}")))?;
+    if looks_like_ucs(&raw, is_archive_suffix(path), false) {
+        let scf = ucs_archive_to_scf(&raw, &provider, false, path_str)?;
+        return Ok(ConfigSource {
+            uri: file_uri(&abs),
+            source: scf,
+            extracted_from_ucs: true,
+        });
+    }
+    if is_archive_suffix(path) {
+        return Err(PathError::Ucs(format!(
+            "{path_str}: not a valid configuration archive"
+        )));
+    }
+    Ok(ConfigSource {
+        uri: file_uri(&abs),
+        source: decode(&raw, strict)?,
+        extracted_from_ucs: false,
+    })
+}
+
+/// Decode bytes to text: lossy replacement, or strict (error on invalid UTF-8).
+fn decode(raw: &[u8], strict: bool) -> Result<String, PathError> {
+    if strict {
+        String::from_utf8(raw.to_vec())
+            .map_err(|e| PathError::Io(format!("invalid UTF-8 in input: {e}")))
+    } else {
+        Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+/// Build a `file://` URI from an absolute path, percent-encoding the path bytes
+/// and leaving `/` plus ASCII alphanumerics and `_.-~` unescaped.
+fn file_uri(abs: &Path) -> String {
+    use std::fmt::Write as _;
+    let s = abs.to_string_lossy();
+    let mut uri = String::from("file://");
+    for &b in s.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~' | b'/');
+        if safe {
+            uri.push(b as char);
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, is_archive_suffix, looks_like_ucs};
+
+    #[test]
+    fn reads_qkview_with_gzip_magic_as_configuration_archive() {
+        let data = include_bytes!("../../../fixtures/sample.ucs");
+        assert!(looks_like_ucs(
+            data,
+            is_archive_suffix(Path::new("support.QKVIEW")),
+            false,
+        ));
+        assert!(!looks_like_ucs(
+            data,
+            is_archive_suffix(Path::new("bigip.conf")),
+            false,
+        ));
+    }
+}
