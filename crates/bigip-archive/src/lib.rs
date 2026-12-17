@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT
 
 //! Read BIG-IP configuration members and extract SCF text from archive bytes.
+//!
+//! [`open`] opens every format, and gives each file with its scope.
 
 #![forbid(unsafe_code)]
 
+pub mod open;
 pub mod openpgp;
 pub mod ucs;
 
+pub use open::{ConfigSet, open};
 pub use openpgp::{OpenPgpError, decrypt_symmetric};
 pub use ucs::{
     ConfigMember, MemberScope, PassphraseProvider, UcsError, UcsFileEntry, config_members,
