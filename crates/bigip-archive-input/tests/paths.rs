@@ -103,3 +103,14 @@ fn prompt_skipped_when_disabled() {
     };
     assert!(resolve_passphrase(&opts).is_err());
 }
+
+#[test]
+fn debug_does_not_show_the_passphrase() {
+    let options = PassphraseOptions {
+        explicit: Some("sentinel-passphrase".to_owned()),
+        ..PassphraseOptions::default()
+    };
+    let text = format!("{options:?}");
+    assert!(!text.contains("sentinel"), "{text}");
+    assert!(text.contains("hidden"), "{text}");
+}

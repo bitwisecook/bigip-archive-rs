@@ -40,8 +40,8 @@ impl From<UcsError> for PathError {
 }
 
 /// How to resolve a UCS decryption passphrase (the `add_passphrase_args` /
-/// `provider_from_args` shape
-#[derive(Debug, Clone)]
+/// `provider_from_args` shape. `Debug` does not show the explicit passphrase.
+#[derive(Clone)]
 pub struct PassphraseOptions {
     /// An explicit passphrase (highest priority).
     pub explicit: Option<String>,
@@ -56,6 +56,17 @@ pub struct PassphraseOptions {
     /// through to the standard "set the env var" error — e.g. when there is no
     /// controlling terminal — matching the provider's TTY fallback.
     pub prompt: Option<fn() -> Result<String, String>>,
+}
+
+impl std::fmt::Debug for PassphraseOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassphraseOptions")
+            .field("explicit", &self.explicit.as_ref().map(|_| "hidden"))
+            .field("env_var", &self.env_var)
+            .field("allow_prompt", &self.allow_prompt)
+            .field("prompt", &self.prompt.is_some())
+            .finish()
+    }
 }
 
 impl Default for PassphraseOptions {
