@@ -238,7 +238,10 @@ const PATH: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
 /// percent-encoded.
 fn file_uri(abs: &Path) -> String {
     let path = abs.to_string_lossy();
-    format!("file://{}", percent_encoding::utf8_percent_encode(&path, PATH))
+    format!(
+        "file://{}",
+        percent_encoding::utf8_percent_encode(&path, PATH)
+    )
 }
 
 #[cfg(test)]
