@@ -225,26 +225,33 @@ fn decode(raw: &[u8], strict: bool) -> Result<String, PathError> {
     }
 }
 
-/// Build a `file://` URI from an absolute path, percent-encoding the path bytes
-/// and leaving `/` plus ASCII alphanumerics and `_.-~` unescaped.
+/// The bytes of a path that a `file://` URI keeps: ASCII alphanumerics,
+/// `/` and `_.-~`.
+const PATH: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'~');
+
+/// Build a `file://` URI from an absolute path. Each other byte of the path is
+/// percent-encoded.
 fn file_uri(abs: &Path) -> String {
-    use std::fmt::Write as _;
-    let s = abs.to_string_lossy();
-    let mut uri = String::from("file://");
-    for &b in s.as_bytes() {
-        let safe = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~' | b'/');
-        if safe {
-            uri.push(b as char);
-        } else {
-            let _ = write!(uri, "%{b:02X}");
-        }
-    }
-    uri
+    let path = abs.to_string_lossy();
+    format!("file://{}", percent_encoding::utf8_percent_encode(&path, PATH))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Path, is_archive_suffix, looks_like_ucs};
+
+    #[test]
+    fn a_file_uri_encodes_each_byte_that_is_not_safe() {
+        assert_eq!(
+            super::file_uri(Path::new("/tmp/a b/é~x_y-z.ucs")),
+            "file:///tmp/a%20b/%C3%A9~x_y-z.ucs"
+        );
+    }
 
     #[test]
     fn reads_qkview_with_gzip_magic_as_configuration_archive() {
