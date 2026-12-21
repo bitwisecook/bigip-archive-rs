@@ -3,7 +3,7 @@
 
 //! Read BIG-IP configuration members and extract SCF text from archive bytes.
 //!
-//! [`open`] opens every format, and gives each file with its scope.
+//! [`open()`] opens every format, and gives each file with its scope.
 
 #![forbid(unsafe_code)]
 

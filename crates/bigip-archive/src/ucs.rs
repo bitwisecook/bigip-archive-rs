@@ -459,8 +459,8 @@ pub fn read_ucs_member(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberScope {
     /// Only forensically-relevant members — the OS files an attacker tampers
-    /// with for persistence, credential theft or log evasion (see
-    /// [`is_forensic_path`]). The default for the report's forensic view.
+    /// with for persistence, credential theft or log evasion. The default for
+    /// the report's forensic view.
     Forensic,
     /// Every regular-file member (macOS cruft already stripped). The full
     /// archive tree, for deep inspection.
@@ -560,7 +560,7 @@ fn is_forensic_path(name: &str) -> bool {
 /// SHA-256, text/binary), decrypting first when the archive is encrypted.
 ///
 /// `scope` selects the whole tree or just the forensically-relevant subset
-/// ([`is_forensic_path`]). Content is not returned — fetch a single member's
+/// ([`MemberScope::Forensic`]). Content is not returned — fetch a single member's
 /// bytes on demand with [`read_ucs_member`]. Everything happens in memory, so a
 /// UCS's secrets never touch disk.
 pub fn list_ucs_members(
