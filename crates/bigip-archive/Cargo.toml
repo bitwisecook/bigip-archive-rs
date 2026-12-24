@@ -11,12 +11,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Gives the public key of each key file, for a comparison with a certificate.
+keys = ["dep:p256", "dep:p384", "dep:p521", "dep:pkcs1", "dep:pkcs8", "dep:sec1"]
+
 [dependencies]
 thiserror = "2"
 flate2 = "1"
 tar = "0.4"
 sha2 = "0.11"
 glomar-pgp = "=0.6.0"
+p256 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic"], optional = true }
+p521 = { version = "0.14", default-features = false, features = ["alloc", "arithmetic"], optional = true }
+pkcs1 = { version = "0.8", features = ["alloc", "zeroize"], optional = true }
+pkcs8 = { version = "0.11", features = ["alloc", "pem"], optional = true }
+sec1 = { version = "0.8", features = ["der"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Enable the browser RNG backend for the OpenPGP dependency.

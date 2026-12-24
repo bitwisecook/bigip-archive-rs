@@ -9,6 +9,8 @@
 
 pub mod open;
 pub mod openpgp;
+#[cfg(feature = "keys")]
+pub mod public_key;
 pub mod ucs;
 
 pub use open::{ConfigSet, open};

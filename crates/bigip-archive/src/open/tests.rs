@@ -264,3 +264,18 @@ fn an_encrypted_archive_needs_a_passphrase() {
     };
     assert!(matches!(open(&bytes, &options), Err(Error::Decrypt(_))));
 }
+
+#[cfg(feature = "keys")]
+#[test]
+fn a_key_file_gives_its_public_key_and_never_its_bytes() {
+    let path = "var/tmp/filestore_temp/files_d/Common_d/certificate_key_d/:Common:www.key_1_1";
+    let key = include_bytes!("../../tests/keys/p256.key");
+    let files = [UCS, &[(path, key)]].concat();
+    let set = open(&archive(&files), &Options::default()).unwrap();
+    let file = set.files.iter().find(|file| file.path == path).unwrap();
+    let public = file.public_key().unwrap().unwrap();
+    assert_eq!(public.der(), include_bytes!("../../tests/keys/p256.spki"));
+    assert_eq!(file.bytes(), None);
+    let config = set.scope(Scope::Partition).next().unwrap();
+    assert!(config.public_key().is_none());
+}

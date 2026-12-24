@@ -7,7 +7,7 @@
 //! configuration file (SCF). It finds the format, applies the limits, decrypts,
 //! and gives each configuration file with its scope. It also gives the
 //! certificate files, and the digest of each key file. It never gives the bytes
-//! of a key.
+//! of a key. With the feature `keys`, it gives the public key of each key file.
 //!
 //! All the work is in memory. No decrypted byte goes to a file.
 
@@ -160,6 +160,8 @@ pub struct File {
     /// The SHA-256 digest of the bytes of the file, in lower-case hexadecimal.
     pub sha256: String,
     content: Content,
+    #[cfg(feature = "keys")]
+    public_key: Option<Result<crate::public_key::PublicKey, crate::public_key::Error>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -187,6 +189,16 @@ impl File {
             Content::Bytes(bytes) => Some(bytes),
             Content::None => None,
         }
+    }
+
+    /// The public key of a key file, or the reason that it is not known. Only a
+    /// key file has one.
+    #[cfg(feature = "keys")]
+    #[must_use]
+    pub fn public_key(
+        &self,
+    ) -> Option<Result<&crate::public_key::PublicKey, &crate::public_key::Error>> {
+        self.public_key.as_ref().map(Result::as_ref)
     }
 }
 
@@ -320,6 +332,8 @@ fn scf(bytes: &[u8], options: &Options<'_>, sha256: String) -> Result<ConfigSet,
             size: bytes.len() as u64,
             sha256,
             content: Content::Text(text.to_owned()),
+            #[cfg(feature = "keys")]
+            public_key: None,
         }],
     })
 }
@@ -484,6 +498,11 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).map_err(invalid)?;
         let sha256 = digest(&bytes);
+        #[cfg(feature = "keys")]
+        let public_key = (scope == Scope::Key).then(|| {
+            let bytes = pkcs8::der::zeroize::Zeroizing::new(std::mem::take(&mut bytes));
+            crate::public_key::of_private_key(&bytes)
+        });
         let content = match scope {
             Scope::Key => Content::None,
             Scope::Certificate => Content::Bytes(bytes),
@@ -502,6 +521,8 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
             size,
             sha256,
             content,
+            #[cfg(feature = "keys")]
+            public_key,
         };
         if found.files.insert(path.clone(), file).is_some() {
             return Err(Error::Duplicate(path));
