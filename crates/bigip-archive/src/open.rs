@@ -63,6 +63,12 @@ pub enum Scope {
     Certificate,
     /// A key file in the file store. The set has only its size and digest.
     Key,
+    /// The database variables of the device: `config/BigDB.dat`. Some values
+    /// can be secrets.
+    Variables,
+    /// The database variables as the version supplies them, with a comment
+    /// about each: a `BigDB.dat` file in `defaults/`, which only a `QKView` has.
+    VariableDefaults,
 }
 
 /// The limits on an archive. An archive over a limit is refused.
@@ -181,7 +187,8 @@ impl File {
         }
     }
 
-    /// The bytes of a certificate file. A key file has no bytes.
+    /// The bytes of a file, such as a certificate or the database variables. A
+    /// key file has no bytes.
     #[must_use]
     pub fn bytes(&self) -> Option<&[u8]> {
         match &self.content {
@@ -226,7 +233,7 @@ pub struct ConfigSet {
     /// hexadecimal.
     pub sha256: String,
     /// The configuration files in the order that BIG-IP loads them, then the
-    /// certificate and key files in the order of their paths.
+    /// other files in the order of their paths.
     pub files: Vec<File>,
 }
 
@@ -381,7 +388,7 @@ fn order(file: &File) -> (u8, String, u8, String) {
     let group = match (file.scope, file.partition_folder()) {
         (Scope::Definitions, _) => 0,
         (Scope::Scripts, _) => 3,
-        (Scope::Certificate | Scope::Key, _) => 4,
+        (Scope::Certificate | Scope::Key | Scope::Variables | Scope::VariableDefaults, _) => 4,
         (_, false) => 1,
         (_, true) => 2,
     };
@@ -450,6 +457,18 @@ fn store_scope(path: &str) -> Option<(Scope, String)> {
     Some((scope, partition.to_owned()))
 }
 
+/// The scope of a file of database variables, from its path. A `QKView` also has
+/// copies of these files in other folders.
+fn variables_scope(path: &str) -> Option<Scope> {
+    match path {
+        "config/BigDB.dat" => Some(Scope::Variables),
+        "defaults/BigDB.dat" | "defaults/BigDB.dat.hardware" | "defaults/BigDB.dat.virtual" => {
+            Some(Scope::VariableDefaults)
+        }
+        _ => None,
+    }
+}
+
 /// macOS adds these files when a person copies an archive.
 fn is_macos_cruft(path: &str) -> bool {
     path.starts_with("__MACOSX/")
@@ -482,7 +501,9 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
         }
         let path = path.to_owned();
         let size = entry.size();
-        let (scope, partition) = if let Some((scope, partition)) = config_scope(&path) {
+        let config =
+            config_scope(&path).or_else(|| variables_scope(&path).map(|scope| (scope, "Common")));
+        let (scope, partition) = if let Some((scope, partition)) = config {
             config_left = config_left
                 .checked_sub(size)
                 .ok_or(Error::Limit("configuration"))?;
@@ -505,7 +526,9 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
         });
         let content = match scope {
             Scope::Key => Content::None,
-            Scope::Certificate => Content::Bytes(bytes),
+            Scope::Certificate | Scope::Variables | Scope::VariableDefaults => {
+                Content::Bytes(bytes)
+            }
             // The parser needs the traffic objects exactly. The other files
             // are only for display, so a byte that is not UTF-8 becomes a
             // replacement character.

@@ -279,3 +279,23 @@ fn a_key_file_gives_its_public_key_and_never_its_bytes() {
     let config = set.scope(Scope::Partition).next().unwrap();
     assert!(config.public_key().is_none());
 }
+
+#[test]
+fn the_database_variables_are_not_configuration_text() {
+    let mut files = UCS.to_vec();
+    files.extend([
+        ("config/BigDB.dat", &b"[Lab.Mode]\nvalue=hunter2\n"[..]),
+        ("config/.diffVersions/config/BigDB.dat/BigDB.dat", b"old"),
+        ("defaults/BigDB.dat.virtual", b"# About it.\n[Lab.Mode]\n"),
+    ]);
+    let set = open(&archive(&files), &Options::default()).unwrap();
+    let bytes = |scope| {
+        let found: Vec<_> = set.scope(scope).map(|file| file.bytes().unwrap()).collect();
+        found.concat()
+    };
+    assert_eq!(bytes(Scope::Variables), b"[Lab.Mode]\nvalue=hunter2\n");
+    let defaults = bytes(Scope::VariableDefaults);
+    assert_eq!(defaults, b"# About it.\n[Lab.Mode]\n");
+    assert!(!set.text().contains("Lab.Mode"));
+    assert!(!format!("{set:?}").contains("hunter2"));
+}
