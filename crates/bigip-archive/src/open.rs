@@ -71,6 +71,8 @@ pub enum Scope {
     VariableDefaults,
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
 /// The limits on an archive. An archive over a limit is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
@@ -80,19 +82,30 @@ pub struct Limits {
     pub scf: u64,
     /// The bytes of all configuration files together.
     pub config: u64,
-    /// The bytes of the archive after decompression.
+    /// The most bytes of an archive after decompression. A small archive has a
+    /// lower limit: 512 MiB, or 32 times its size if that is more.
     pub expanded: u64,
     /// The bytes of one certificate or key file.
     pub file: u64,
 }
 
+impl Limits {
+    /// The limit after decompression for an archive of `size` bytes. A good
+    /// archive grows with its size, and a small file that grows to many
+    /// gibibytes is not one.
+    fn expanded_for(&self, size: usize) -> u64 {
+        let usual = (size as u64).saturating_mul(32).max(GIB / 2);
+        self.expanded.min(usual)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            input: 256 * 1024 * 1024,
+            input: 2 * GIB,
             scf: 32 * 1024 * 1024,
             config: 32 * 1024 * 1024,
-            expanded: 512 * 1024 * 1024,
+            expanded: 16 * GIB,
             file: 16 * 1024 * 1024,
         }
     }
@@ -480,7 +493,8 @@ fn is_macos_cruft(path: &str) -> bool {
 
 fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
     let invalid = |error: std::io::Error| Error::Invalid(error.to_string());
-    let expanded = flate2::read::MultiGzDecoder::new(archive).take(limits.expanded);
+    let expanded =
+        flate2::read::MultiGzDecoder::new(archive).take(limits.expanded_for(archive.len()));
     let mut tar = Archive::new(expanded);
     let mut found = Found::default();
     let mut config_left = limits.config;

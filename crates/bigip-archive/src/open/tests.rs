@@ -219,6 +219,38 @@ fn each_limit_refuses_an_archive_over_it() {
 }
 
 #[test]
+fn the_limit_after_decompression_follows_the_size_of_the_archive() {
+    let limits = Limits::default();
+    let mib = 1024 * 1024;
+    assert!(limits.input > 274 * mib);
+    assert_eq!(limits.expanded_for(1024), 512 * mib);
+    assert_eq!(limits.expanded_for(274 << 20), 274 * 32 * mib);
+    assert_eq!(limits.expanded_for(2 << 30), limits.expanded);
+    let low = Limits {
+        expanded: 1024,
+        ..limits
+    };
+    assert_eq!(low.expanded_for(274 << 20), 1024);
+}
+
+#[test]
+fn a_small_archive_that_grows_too_much_is_refused() {
+    let mut bytes = archive(UCS);
+    let zeros = vec![0; 1 << 20];
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut packed, &zeros).unwrap();
+    let packed = packed.finish().unwrap();
+    for _ in 0..512 {
+        bytes.extend_from_slice(&packed);
+    }
+    let refused = open(&bytes, &Options::default()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the archive is over its expanded limit"
+    );
+}
+
+#[test]
 fn an_archive_that_is_not_complete_or_clear_is_refused() {
     let duplicate = archive(&[
         ("config/bigip.conf", b"a\n"),
