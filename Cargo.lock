@@ -56,7 +56,9 @@ name = "bigip-archive-input"
 version = "0.1.1"
 dependencies = [
  "bigip-archive",
+ "flate2",
  "percent-encoding",
+ "tar",
  "temp-env",
  "thiserror",
 ]
