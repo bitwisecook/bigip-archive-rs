@@ -7,7 +7,7 @@
 //! configuration file (SCF). It finds the format, applies the limits, decrypts,
 //! and gives each configuration file with its scope. It also gives the
 //! certificate files, and the digest of each key file. It never gives the bytes
-//! of a key.
+//! of a key. With the feature `keys`, it gives the public key of each key file.
 //!
 //! All the work is in memory. No decrypted byte goes to a file.
 
@@ -63,7 +63,15 @@ pub enum Scope {
     Certificate,
     /// A key file in the file store. The set has only its size and digest.
     Key,
+    /// The database variables of the device: `config/BigDB.dat`. Some values
+    /// can be secrets.
+    Variables,
+    /// The database variables as the version supplies them, with a comment
+    /// about each: a `BigDB.dat` file in `defaults/`, which only a `QKView` has.
+    VariableDefaults,
 }
+
+const GIB: u64 = 1024 * 1024 * 1024;
 
 /// The limits on an archive. An archive over a limit is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,19 +82,30 @@ pub struct Limits {
     pub scf: u64,
     /// The bytes of all configuration files together.
     pub config: u64,
-    /// The bytes of the archive after decompression.
+    /// The most bytes of an archive after decompression. A small archive has a
+    /// lower limit: 512 MiB, or 32 times its size if that is more.
     pub expanded: u64,
     /// The bytes of one certificate or key file.
     pub file: u64,
 }
 
+impl Limits {
+    /// The limit after decompression for an archive of `size` bytes. A good
+    /// archive grows with its size, and a small file that grows to many
+    /// gibibytes is not one.
+    fn expanded_for(&self, size: usize) -> u64 {
+        let usual = (size as u64).saturating_mul(32).max(GIB / 2);
+        self.expanded.min(usual)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            input: 256 * 1024 * 1024,
+            input: 2 * GIB,
             scf: 32 * 1024 * 1024,
             config: 32 * 1024 * 1024,
-            expanded: 512 * 1024 * 1024,
+            expanded: 16 * GIB,
             file: 16 * 1024 * 1024,
         }
     }
@@ -160,6 +179,8 @@ pub struct File {
     /// The SHA-256 digest of the bytes of the file, in lower-case hexadecimal.
     pub sha256: String,
     content: Content,
+    #[cfg(feature = "keys")]
+    public_key: Option<Result<crate::public_key::PublicKey, crate::public_key::Error>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -179,7 +200,8 @@ impl File {
         }
     }
 
-    /// The bytes of a certificate file. A key file has no bytes.
+    /// The bytes of a file, such as a certificate or the database variables. A
+    /// key file has no bytes.
     #[must_use]
     pub fn bytes(&self) -> Option<&[u8]> {
         match &self.content {
@@ -187,6 +209,16 @@ impl File {
             Content::Bytes(bytes) => Some(bytes),
             Content::None => None,
         }
+    }
+
+    /// The public key of a key file, or the reason that it is not known. Only a
+    /// key file has one.
+    #[cfg(feature = "keys")]
+    #[must_use]
+    pub fn public_key(
+        &self,
+    ) -> Option<Result<&crate::public_key::PublicKey, &crate::public_key::Error>> {
+        self.public_key.as_ref().map(Result::as_ref)
     }
 }
 
@@ -214,7 +246,7 @@ pub struct ConfigSet {
     /// hexadecimal.
     pub sha256: String,
     /// The configuration files in the order that BIG-IP loads them, then the
-    /// certificate and key files in the order of their paths.
+    /// other files in the order of their paths.
     pub files: Vec<File>,
 }
 
@@ -320,6 +352,8 @@ fn scf(bytes: &[u8], options: &Options<'_>, sha256: String) -> Result<ConfigSet,
             size: bytes.len() as u64,
             sha256,
             content: Content::Text(text.to_owned()),
+            #[cfg(feature = "keys")]
+            public_key: None,
         }],
     })
 }
@@ -367,7 +401,7 @@ fn order(file: &File) -> (u8, String, u8, String) {
     let group = match (file.scope, file.partition_folder()) {
         (Scope::Definitions, _) => 0,
         (Scope::Scripts, _) => 3,
-        (Scope::Certificate | Scope::Key, _) => 4,
+        (Scope::Certificate | Scope::Key | Scope::Variables | Scope::VariableDefaults, _) => 4,
         (_, false) => 1,
         (_, true) => 2,
     };
@@ -436,6 +470,18 @@ fn store_scope(path: &str) -> Option<(Scope, String)> {
     Some((scope, partition.to_owned()))
 }
 
+/// The scope of a file of database variables, from its path. A `QKView` also has
+/// copies of these files in other folders.
+fn variables_scope(path: &str) -> Option<Scope> {
+    match path {
+        "config/BigDB.dat" => Some(Scope::Variables),
+        "defaults/BigDB.dat" | "defaults/BigDB.dat.hardware" | "defaults/BigDB.dat.virtual" => {
+            Some(Scope::VariableDefaults)
+        }
+        _ => None,
+    }
+}
+
 /// macOS adds these files when a person copies an archive.
 fn is_macos_cruft(path: &str) -> bool {
     path.starts_with("__MACOSX/")
@@ -447,7 +493,8 @@ fn is_macos_cruft(path: &str) -> bool {
 
 fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
     let invalid = |error: std::io::Error| Error::Invalid(error.to_string());
-    let expanded = flate2::read::MultiGzDecoder::new(archive).take(limits.expanded);
+    let expanded =
+        flate2::read::MultiGzDecoder::new(archive).take(limits.expanded_for(archive.len()));
     let mut tar = Archive::new(expanded);
     let mut found = Found::default();
     let mut config_left = limits.config;
@@ -468,7 +515,9 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
         }
         let path = path.to_owned();
         let size = entry.size();
-        let (scope, partition) = if let Some((scope, partition)) = config_scope(&path) {
+        let config =
+            config_scope(&path).or_else(|| variables_scope(&path).map(|scope| (scope, "Common")));
+        let (scope, partition) = if let Some((scope, partition)) = config {
             config_left = config_left
                 .checked_sub(size)
                 .ok_or(Error::Limit("configuration"))?;
@@ -484,9 +533,16 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).map_err(invalid)?;
         let sha256 = digest(&bytes);
+        #[cfg(feature = "keys")]
+        let public_key = (scope == Scope::Key).then(|| {
+            let bytes = pkcs8::der::zeroize::Zeroizing::new(std::mem::take(&mut bytes));
+            crate::public_key::of_private_key(&bytes)
+        });
         let content = match scope {
             Scope::Key => Content::None,
-            Scope::Certificate => Content::Bytes(bytes),
+            Scope::Certificate | Scope::Variables | Scope::VariableDefaults => {
+                Content::Bytes(bytes)
+            }
             // The parser needs the traffic objects exactly. The other files
             // are only for display, so a byte that is not UTF-8 becomes a
             // replacement character.
@@ -502,6 +558,8 @@ fn members(archive: &[u8], limits: &Limits) -> Result<Found, Error> {
             size,
             sha256,
             content,
+            #[cfg(feature = "keys")]
+            public_key,
         };
         if found.files.insert(path.clone(), file).is_some() {
             return Err(Error::Duplicate(path));

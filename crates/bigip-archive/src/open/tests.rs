@@ -219,6 +219,38 @@ fn each_limit_refuses_an_archive_over_it() {
 }
 
 #[test]
+fn the_limit_after_decompression_follows_the_size_of_the_archive() {
+    let limits = Limits::default();
+    let mib = 1024 * 1024;
+    assert!(limits.input > 274 * mib);
+    assert_eq!(limits.expanded_for(1024), 512 * mib);
+    assert_eq!(limits.expanded_for(274 << 20), 274 * 32 * mib);
+    assert_eq!(limits.expanded_for(2 << 30), limits.expanded);
+    let low = Limits {
+        expanded: 1024,
+        ..limits
+    };
+    assert_eq!(low.expanded_for(274 << 20), 1024);
+}
+
+#[test]
+fn a_small_archive_that_grows_too_much_is_refused() {
+    let mut bytes = archive(UCS);
+    let zeros = vec![0; 1 << 20];
+    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut packed, &zeros).unwrap();
+    let packed = packed.finish().unwrap();
+    for _ in 0..512 {
+        bytes.extend_from_slice(&packed);
+    }
+    let refused = open(&bytes, &Options::default()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the archive is over its expanded limit"
+    );
+}
+
+#[test]
 fn an_archive_that_is_not_complete_or_clear_is_refused() {
     let duplicate = archive(&[
         ("config/bigip.conf", b"a\n"),
@@ -263,4 +295,39 @@ fn an_encrypted_archive_needs_a_passphrase() {
         ..Options::default()
     };
     assert!(matches!(open(&bytes, &options), Err(Error::Decrypt(_))));
+}
+
+#[cfg(feature = "keys")]
+#[test]
+fn a_key_file_gives_its_public_key_and_never_its_bytes() {
+    let path = "var/tmp/filestore_temp/files_d/Common_d/certificate_key_d/:Common:www.key_1_1";
+    let key = include_bytes!("../../tests/keys/p256.key");
+    let files = [UCS, &[(path, key)]].concat();
+    let set = open(&archive(&files), &Options::default()).unwrap();
+    let file = set.files.iter().find(|file| file.path == path).unwrap();
+    let public = file.public_key().unwrap().unwrap();
+    assert_eq!(public.der(), include_bytes!("../../tests/keys/p256.spki"));
+    assert_eq!(file.bytes(), None);
+    let config = set.scope(Scope::Partition).next().unwrap();
+    assert!(config.public_key().is_none());
+}
+
+#[test]
+fn the_database_variables_are_not_configuration_text() {
+    let mut files = UCS.to_vec();
+    files.extend([
+        ("config/BigDB.dat", &b"[Lab.Mode]\nvalue=hunter2\n"[..]),
+        ("config/.diffVersions/config/BigDB.dat/BigDB.dat", b"old"),
+        ("defaults/BigDB.dat.virtual", b"# About it.\n[Lab.Mode]\n"),
+    ]);
+    let set = open(&archive(&files), &Options::default()).unwrap();
+    let bytes = |scope| {
+        let found: Vec<_> = set.scope(scope).map(|file| file.bytes().unwrap()).collect();
+        found.concat()
+    };
+    assert_eq!(bytes(Scope::Variables), b"[Lab.Mode]\nvalue=hunter2\n");
+    let defaults = bytes(Scope::VariableDefaults);
+    assert_eq!(defaults, b"# About it.\n[Lab.Mode]\n");
+    assert!(!set.text().contains("Lab.Mode"));
+    assert!(!format!("{set:?}").contains("hunter2"));
 }
