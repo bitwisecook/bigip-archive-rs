@@ -12,7 +12,9 @@
 use std::io::Read;
 use std::path::Path;
 
-use bigip_archive::{UcsError, is_pgp_bytes, is_ucs_bytes, ucs_archive_to_scf};
+use bigip_archive::{
+    UcsError, UcsScfSource, is_pgp_bytes, is_ucs_bytes, ucs_archive_to_scf_source,
+};
 
 /// The default environment variable for a UCS passphrase.
 pub const DEFAULT_PASSPHRASE_ENV: &str = "F5_UCS_PASSPHRASE";
@@ -25,6 +27,9 @@ pub enum PathError {
     /// Missing file: matches `FileNotFoundError(f"not a file: {path}")`.
     #[error("not a file: {0}")]
     NotAFile(String),
+    /// A path that a `file://` URI cannot hold, because it is not Unicode.
+    #[error("input path is not representable as Unicode: {0:?}")]
+    NonUnicodePath(std::path::PathBuf),
     /// An I/O failure reading the file or stdin.
     #[error("{0}")]
     Io(String),
@@ -134,18 +139,19 @@ fn looks_like_ucs(raw: &[u8], has_archive_suffix: bool, is_stdin: bool) -> bool 
     false
 }
 
-/// Return `(uri, source)` for `path_str`. `-` reads stdin.
+/// Return `(uri, source)` for a path. `-` reads stdin.
 ///
 /// UCS and gzip-tar `QKView` configuration archives, as well as gzip or
-/// `OpenPGP` streams from stdin, are extracted to SCF via [`ucs_archive_to_scf`].
-/// Other inputs are decoded UTF-8 with lossy replacement (invalid bytes →
-/// U+FFFD); `strict` makes an undecodable byte an error instead.
+/// `OpenPGP` streams from stdin, are extracted to SCF via
+/// [`ucs_archive_to_scf_source`]. Other inputs are decoded UTF-8 with lossy
+/// replacement (invalid bytes → U+FFFD); `strict` makes an undecodable byte an
+/// error instead.
 pub fn read_path(
-    path_str: &str,
+    path: impl AsRef<Path>,
     strict: bool,
     opts: &PassphraseOptions,
 ) -> Result<(String, String), PathError> {
-    let input = read_source(path_str, strict, opts)?;
+    let input = read_source(path, strict, opts)?;
     Ok((input.uri, input.source))
 }
 
@@ -158,71 +164,98 @@ pub struct ConfigSource {
     pub source: String,
     /// Whether the source was extracted from an archive.
     pub extracted_from_ucs: bool,
+    original: Original,
+}
+
+/// What the text was decoded from.
+#[derive(Debug, Clone)]
+enum Original {
+    Text(Vec<u8>),
+    Archive(UcsScfSource),
+}
+
+impl ConfigSource {
+    fn text(uri: String, bytes: Vec<u8>) -> Self {
+        ConfigSource {
+            uri,
+            source: String::from_utf8_lossy(&bytes).into_owned(),
+            extracted_from_ucs: false,
+            original: Original::Text(bytes),
+        }
+    }
+
+    fn archive(uri: String, source: UcsScfSource) -> Self {
+        ConfigSource {
+            uri,
+            source: source.text().to_owned(),
+            extracted_from_ucs: true,
+            original: Original::Archive(source),
+        }
+    }
+
+    /// Check that the text holds every original byte, so that an edit of it
+    /// can be written back.
+    pub fn require_faithful(&self) -> Result<(), PathError> {
+        match &self.original {
+            Original::Text(bytes) => std::str::from_utf8(bytes)
+                .map(|_| ())
+                .map_err(|e| PathError::Io(format!("invalid UTF-8 in input: {e}"))),
+            Original::Archive(source) => source.require_faithful().map_err(Into::into),
+        }
+    }
 }
 
 /// Read text or extract an archive while retaining input provenance.
 pub fn read_source(
-    path_str: &str,
+    path: impl AsRef<Path>,
     strict: bool,
     opts: &PassphraseOptions,
 ) -> Result<ConfigSource, PathError> {
+    let input = read_original(path.as_ref(), opts)?;
+    if strict {
+        input.require_faithful()?;
+    }
+    Ok(input)
+}
+
+fn read_original(path: &Path, opts: &PassphraseOptions) -> Result<ConfigSource, PathError> {
     let provider = move || resolve_passphrase(opts);
 
-    if path_str == "-" {
+    if path.as_os_str() == "-" {
+        let uri = "stdin://input".to_owned();
         let mut raw = Vec::new();
         std::io::stdin()
             .read_to_end(&mut raw)
             .map_err(|e| PathError::Io(format!("failed to read stdin: {e}")))?;
         if looks_like_ucs(&raw, false, true) {
-            let scf = ucs_archive_to_scf(&raw, &provider, false, "stdin")?;
-            return Ok(ConfigSource {
-                uri: "stdin://input".to_owned(),
-                source: scf,
-                extracted_from_ucs: true,
-            });
+            let scf = ucs_archive_to_scf_source(&raw, &provider, false, "stdin")?;
+            return Ok(ConfigSource::archive(uri, scf));
         }
-        return Ok(ConfigSource {
-            uri: "stdin://input".to_owned(),
-            source: decode(&raw, strict)?,
-            extracted_from_ucs: false,
-        });
+        return Ok(ConfigSource::text(uri, raw));
     }
 
-    let path = Path::new(path_str);
-    let abs = std::fs::canonicalize(path).map_err(|_| PathError::NotAFile(path_str.to_owned()))?;
+    let shown = path
+        .to_str()
+        .ok_or_else(|| PathError::NonUnicodePath(path.to_path_buf()))?;
+    let abs = std::fs::canonicalize(path).map_err(|_| PathError::NotAFile(shown.to_owned()))?;
     if !abs.is_file() {
-        return Err(PathError::NotAFile(path_str.to_owned()));
+        return Err(PathError::NotAFile(shown.to_owned()));
     }
-    let raw = std::fs::read(&abs)
-        .map_err(|e| PathError::Io(format!("failed to read {path_str}: {e}")))?;
+    if abs.to_str().is_none() {
+        return Err(PathError::NonUnicodePath(abs));
+    }
+    let raw =
+        std::fs::read(&abs).map_err(|e| PathError::Io(format!("failed to read {shown}: {e}")))?;
     if looks_like_ucs(&raw, is_archive_suffix(path), false) {
-        let scf = ucs_archive_to_scf(&raw, &provider, false, path_str)?;
-        return Ok(ConfigSource {
-            uri: file_uri(&abs),
-            source: scf,
-            extracted_from_ucs: true,
-        });
+        let scf = ucs_archive_to_scf_source(&raw, &provider, false, shown)?;
+        return Ok(ConfigSource::archive(file_uri(&abs), scf));
     }
     if is_archive_suffix(path) {
         return Err(PathError::Ucs(format!(
-            "{path_str}: not a valid configuration archive"
+            "{shown}: not a valid configuration archive"
         )));
     }
-    Ok(ConfigSource {
-        uri: file_uri(&abs),
-        source: decode(&raw, strict)?,
-        extracted_from_ucs: false,
-    })
-}
-
-/// Decode bytes to text: lossy replacement, or strict (error on invalid UTF-8).
-fn decode(raw: &[u8], strict: bool) -> Result<String, PathError> {
-    if strict {
-        String::from_utf8(raw.to_vec())
-            .map_err(|e| PathError::Io(format!("invalid UTF-8 in input: {e}")))
-    } else {
-        Ok(String::from_utf8_lossy(raw).into_owned())
-    }
+    Ok(ConfigSource::text(file_uri(&abs), raw))
 }
 
 /// The bytes of a path that a `file://` URI keeps: ASCII alphanumerics,
